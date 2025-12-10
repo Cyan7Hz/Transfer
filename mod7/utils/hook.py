@@ -1,8 +1,19 @@
 import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
 from peft import PeftModel
-from typing import Optional, Tuple, Union
+from typing import Optional, Tuple, Union, List
 import logging
+
+# VERL相关导入
+import os
+import hydra
+import ray
+from omegaconf import OmegaConf
+from verl import DataProto
+from verl.single_controller.ray import RayClassWithInitArgs, RayResourcePool, RayWorkerGroup
+from verl.utils import hf_tokenizer
+from verl.utils.fs import copy_to_local
+from verl.workers.fsdp_workers import ActorRolloutRefWorker
 
 logger = logging.getLogger(__name__)
 
@@ -51,9 +62,118 @@ class HiddenVectorExtractor:
         self.model.eval()
         logger.info(f"模型已加载到设备: {device}")
         
+    def setup_verl_generation(self, config):
+        """
+        设置VERL生成环境
+        
+        Args:
+            config: VERL配置对象
+        """
+        if not ray.is_initialized():
+            # 初始化Ray集群
+            default_runtime_env = {"env_vars": {"TOKENIZERS_PARALLELISM": "true", "NCCL_DEBUG": "WARN"}}
+            ray_init_kwargs = config.ray_kwargs.get("ray_init", {})
+            runtime_env_kwargs = ray_init_kwargs.get("runtime_env", {})
+            runtime_env = OmegaConf.merge(default_runtime_env, runtime_env_kwargs)
+            ray_init_kwargs = OmegaConf.create({**ray_init_kwargs, "runtime_env": runtime_env})
+            ray.init(**OmegaConf.to_container(ray_init_kwargs))
+
+        # 加载tokenizer
+        local_path = copy_to_local(config.model.path)
+        trust_remote_code = config.data.get("trust_remote_code", False)
+        self.verl_tokenizer = hf_tokenizer(local_path, trust_remote_code=trust_remote_code)
+        
+        # 创建worker组
+        ray_cls_with_init = RayClassWithInitArgs(cls=ray.remote(ActorRolloutRefWorker), config=config, role="rollout")
+        resource_pool = RayResourcePool(process_on_nodes=[config.trainer.n_gpus_per_node] * config.trainer.nnodes)
+        self.wg = RayWorkerGroup(
+            resource_pool=resource_pool,
+            ray_cls_with_init=ray_cls_with_init, 
+            device_name=config.trainer.device,
+        )
+        self.wg.init_model()
+        
+        logger.info("VERL生成环境已设置")
+        
+    def verl_generate_with_hidden_extraction(self, prompts: List[List[dict]], target_layer: int = -1):
+        """
+        使用VERL生成并提取指定层的隐藏向量
+        
+        Args:
+            prompts: 提示列表，每个元素是一个对话格式的字典列表
+            target_layer: 目标层索引
+            
+        Returns:
+            生成的响应和隐藏向量
+        """
+        # 应用chat模板
+        inputs = self.verl_tokenizer.apply_chat_template(
+            prompts,
+            add_generation_prompt=True,
+            padding=True,
+            truncation=True,
+            max_length=2048,  # 可根据需要调整
+            return_tensors="pt",
+            return_dict=True,
+            tokenize=True,
+        )
+        
+        input_ids = inputs["input_ids"]
+        attention_mask = inputs["attention_mask"]
+        
+        # 创建DataProto
+        batch_dict = {"input_ids": input_ids, "attention_mask": attention_mask}
+        data = DataProto.from_dict(batch_dict)
+        
+        # 生成序列
+        output = self.wg.generate_sequences(data)
+        
+        # 提取隐藏向量（简化版，实际应用中可能需要修改VERL的worker来直接返回隐藏状态）
+        hidden_vector = self._extract_hidden_from_verl_output(
+            output, prompts, target_layer=target_layer
+        )
+        
+        return output, hidden_vector
+        
+    def _extract_hidden_from_verl_output(self, output, prompts, target_layer=-1):
+        """
+        从VERL输出中提取隐藏向量的辅助方法
+        
+        Args:
+            output: VERL生成的输出
+            prompts: 原始提示
+            target_layer: 目标层索引
+            
+        Returns:
+            提取的隐藏向量
+        """
+        # 从VERL输出数据中提取响应文本
+        response_texts = []
+        for i in range(len(output)):
+            data_item = output[i]
+            prompt_length = data_item.batch["prompts"].shape[-1] if "prompts" in data_item.batch else 0
+            valid_response_length = data_item.batch["attention_mask"][prompt_length:].sum()
+            valid_response_ids = data_item.batch["responses"][:valid_response_length]
+            response_str = self.verl_tokenizer.decode(valid_response_ids, skip_special_tokens=True)
+            response_texts.append(response_str)
+        
+        # 重构完整文本用于隐藏向量提取
+        # 注意：这种方法不如直接从模型内部获取隐藏状态准确
+        full_prompts = []
+        for i, prompt in enumerate(prompts):
+            # 构建完整的对话历史
+            full_text = self.verl_tokenizer.apply_chat_template(
+                prompt + [{"role": "assistant", "content": response_texts[i]}],
+                tokenize=False
+            )
+            full_prompts.append(full_text)
+            
+        # 使用现有方法提取隐藏向量
+        return self.extract_last_token_hidden_vector(full_prompts, target_layer=target_layer)
+
     def extract_last_token_hidden_vector(
         self,
-        prompt: str,
+        prompt: Union[str, List[str]],
         target_layer: int = -1,
         return_all_hidden_states: bool = False
     ) -> Union[torch.Tensor, Tuple[torch.Tensor, tuple]]:
@@ -61,13 +181,17 @@ class HiddenVectorExtractor:
         提取指定层的最后一个token隐藏向量
         
         Args:
-            prompt: 输入提示文本
+            prompt: 输入提示文本（单个字符串或字符串列表）
             target_layer: 目标层索引（默认为最后一层）
             return_all_hidden_states: 是否返回所有层的隐藏状态
             
         Returns:
             指定层最后一个token的隐藏向量，或者包含所有隐藏状态的元组
         """
+        # 确保输入是列表格式
+        if isinstance(prompt, str):
+            prompt = [prompt]
+            
         # 编码输入
         inputs = self.tokenizer(
             prompt, 
@@ -248,7 +372,7 @@ def create_hidden_vector_extractor(
     trust_remote_code: bool = True
 ) -> HiddenVectorExtractor:
     """
-    创建HiddenVectorExtractor实例的便捷函数
+    创建HiddenVectorExtractor实例的便捷函数，任务分发
     
     Args:
         base_model_name_or_path: 基础模型路径
